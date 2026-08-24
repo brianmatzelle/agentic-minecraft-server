@@ -11,7 +11,7 @@ ever merges a PR and runs the existing deploy gate.
 
 | File | Role |
 |---|---|
-| `scripts/deploy.sh --health-check` | The deploy gate + a boot-health check. After `docker compose up -d` it waits for itzg's `Done (Ns)!` marker; if the server doesn't boot it **restores the previous `MODRINTH_PROJECTS` and redeploys**, then exits non-zero. Benefits manual deploys too. |
+| `scripts/deploy.sh --health-check` | The deploy gate + a boot-health check. After `docker compose --profile game up -d` it waits for itzg's `Done (Ns)!` marker; if the server doesn't boot it **restores the previous `MODRINTH_PROJECTS` and redeploys**, then exits non-zero. Benefits manual deploys too. A deploy necessarily wakes a sleeping server, so it puts it back to sleep afterwards unless someone is online (`--stay-awake` opts out) — see `docs/sleep-on-idle.md`. |
 | `scripts/auto-deploy.sh` | The watcher. One pass: (1) optionally auto-merge eligible mod-add PRs, (2) fast-forward `main`, (3) run a health-checked deploy if the mod files changed, (4) quarantine + alert on failure. Inert unless `GARVIS_AUTODEPLOY=on`. |
 | `infra/systemd/garvis-auto-deploy.{service,timer}` | Runs the watcher every ~3 minutes as a `--user` oneshot. |
 

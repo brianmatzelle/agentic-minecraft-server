@@ -33,13 +33,14 @@ MODLIST="$REPO_ROOT/apps/agent/modlist.txt"
 SERVER_DIR="$REPO_ROOT/apps/server"
 ENV_FILE="$SERVER_DIR/.env"
 
-DRY_RUN=0; DO_UP=1; HEALTH_CHECK=0; DO_ROLLBACK=1; TIMEOUT=420
+DRY_RUN=0; DO_UP=1; HEALTH_CHECK=0; DO_ROLLBACK=1; TIMEOUT=420; STAY_AWAKE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run)      DRY_RUN=1 ;;
     --no-up)        DO_UP=0 ;;
     --health-check) HEALTH_CHECK=1 ;;
     --no-rollback)  DO_ROLLBACK=0 ;;
+    --stay-awake)   STAY_AWAKE=1 ;;   # leave the server running after a healthy deploy
     --timeout)      shift; TIMEOUT="${1:?--timeout needs a value in seconds}" ;;
     --timeout=*)    TIMEOUT="${1#*=}" ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -69,7 +70,34 @@ set_modrinth_projects() {
   fi
 }
 
-compose_up() { ( cd "$SERVER_DIR" && docker compose up -d ); }
+# --profile game is REQUIRED since 2026-08-24: the minecraft service sits behind
+# a compose profile so that a bare `docker compose up -d` (and a reboot) leaves it
+# ASLEEP. A deploy is one of the few things that deliberately starts it — it has to
+# boot the new mod set to prove it is healthy. See docs/sleep-on-idle.md.
+compose_up() { ( cd "$SERVER_DIR" && docker compose --profile game up -d ); }
+
+# Put the server back to sleep after a deploy unless somebody is actually playing.
+# Without this every merge would silently leave a 12 GB JVM resident until the next
+# join-and-leave cycle, which defeats the whole point of sleeping on idle.
+back_to_sleep() {
+  local players=""
+  if [ "$STAY_AWAKE" -eq 1 ]; then
+    echo "--stay-awake: leaving the server running."
+    return 0
+  fi
+  players="$(docker exec mc-neoforge rcon-cli list 2>/dev/null | tr -d '\r' \
+             | sed -nE 's/.*There are ([0-9]+) of a max.*/\1/p' | head -1)"
+  if [ -z "$players" ]; then
+    echo "⚠️  Could not read the player list — leaving the server running."
+    return 0
+  fi
+  if [ "$players" -gt 0 ]; then
+    echo "👥 ${players} player(s) online — leaving it up; lazymc sleeps it when they leave."
+    return 0
+  fi
+  echo "💤 Nobody online — back to sleep (lazymc wakes it on the next join)…"
+  ( cd "$SERVER_DIR" && docker compose --profile game stop minecraft )
+}
 
 # Wait until the minecraft container's own healthcheck (itzg's mc-health — the same
 # signal the backup/metrics sidecars gate on via `service_healthy`) reports healthy,
@@ -91,7 +119,7 @@ wait_for_ready() {
   local cid="" state="" health="" started="" matched=""
   echo "⏳ Waiting up to ${timeout_s}s for the container healthcheck to report healthy…"
   while :; do
-    cid="$( (cd "$SERVER_DIR" && docker compose ps -aq minecraft) 2>/dev/null | head -1 || true)"
+    cid="$( (cd "$SERVER_DIR" && docker compose --profile game ps -aq minecraft) 2>/dev/null | head -1 || true)"
     state=""; health=""
     if [ -n "$cid" ]; then
       state="$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || true)"
@@ -139,7 +167,7 @@ echo "Canonical mods -> ${slugs:-(none)}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] would set MODRINTH_PROJECTS=${slugs} in $ENV_FILE (was: ${PREV_SLUGS:-<unset>})"
-  echo "[dry-run] would run: (cd $SERVER_DIR && docker compose up -d)"
+  echo "[dry-run] would run: (cd $SERVER_DIR && docker compose --profile game up -d)"
   [ "$HEALTH_CHECK" -eq 1 ] && echo "[dry-run] would wait ${TIMEOUT}s for readiness; rollback=$([ $DO_ROLLBACK -eq 1 ] && echo on || echo off)"
   exit 0
 fi
@@ -157,11 +185,14 @@ compose_up
 
 if [ "$HEALTH_CHECK" -eq 0 ]; then
   echo "Done. Watch boot: (cd $SERVER_DIR && docker compose logs -f)"
+  echo "NOTE: the server is now AWAKE. It sleeps on its own after 20 idle minutes,"
+  echo "      or right now with: (cd $SERVER_DIR && docker compose --profile game stop minecraft)"
   exit 0
 fi
 
 if wait_for_ready "$TIMEOUT"; then
   echo "🎉 Deploy healthy."
+  back_to_sleep
   exit 0
 fi
 
@@ -172,6 +203,7 @@ if [ "$DO_ROLLBACK" -eq 1 ] && [ -n "$PREV_SLUGS" ] && [ "$slugs" != "$PREV_SLUG
   compose_up
   if wait_for_ready "$TIMEOUT"; then
     echo "✅ Rolled back to the previous mod set — server is healthy again."
+    back_to_sleep
   else
     echo "🚨 Rollback redeploy ALSO failed to report ready — MANUAL INTERVENTION NEEDED." >&2
   fi

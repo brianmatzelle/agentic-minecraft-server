@@ -1,0 +1,105 @@
+# lazymc — sleep the Minecraft server when nobody is playing, wake it on join.
+#
+# THE REPO IS THE SOURCE OF TRUTH for this file: it is bind-mounted read-only
+# into mc-lazymc, so edit here and `docker compose restart lazymc` to apply.
+# Restarting lazymc never touches a running game server — it only forgets that
+# it is running (the next join re-syncs).
+#
+# Deliberately close to the config the AWS side has run in production since
+# 2026-07 (packages/tenant-stack/src/router.ts in ../../../starting.cc). The
+# timings are the one real difference: an EC2 box takes 2-3 minutes to boot, this
+# container takes ~30 SECONDS, so the wake is nearly invisible here.
+
+[public]
+# Host networking: this IS the public game port, the one the router forwards.
+address = "0.0.0.0:25565"
+# Advertised to clients while the server is asleep and cannot answer for itself.
+# Must match the real server or the multiplayer list shows an incompatible-version
+# cross. 767 = the protocol number for 1.21.1.
+version = "1.21.1"
+protocol = 767
+
+[server]
+# The game server behind us, published host-only on 25566 by the minecraft
+# service. A literal loopback address, NOT a compose service name: a stopped
+# container drops out of compose's DNS, and "connection refused" is a state
+# lazymc understands while "cannot resolve" is not.
+address = "127.0.0.1:25566"
+
+# Read-only view of server-data, purely so wake_whitelist and block_banned_ips
+# can read whitelist.json / banned-ips.json. lazymc never writes here.
+directory = "/server"
+
+# Spawning this = start the server, SIGTERM = stop it. See start-server.sh.
+command = "/opt/lazymc/start-server.sh"
+
+# freeze_process would SIGSTOP the server instead of stopping it — which frees no
+# RAM at all, and reclaiming RAM is the entire point. It also cannot work here:
+# the command is a shim, not the JVM.
+freeze_process = false
+
+# Boot is ~30s measured, but a Modrinth-degraded start re-resolves 57 mods with a
+# 5-minute per-request timeout (FETCH_RESPONSE_TIMEOUT in docker-compose.yml), so
+# leave real headroom before declaring the start failed.
+start_timeout = 300
+# Longer than the container's stop_grace_period (120s) so a slow modded world
+# save is never cut short.
+stop_timeout = 180
+
+# Only players on whitelist.json may wake the server. The whitelist is already
+# enforced for actually joining, so this changes nothing for friends — it just
+# means the internet's port scanners cannot spin up a 12 GB JVM.
+# NOTE: lazymc reads the file when it needs it, but if a freshly whitelisted
+# player cannot wake the server, `docker compose restart lazymc`.
+wake_whitelist = true
+block_banned_ips = true
+
+# All false on purpose: nothing but a real join should start the server, which is
+# what makes "asleep" the default state across reboots and deploys.
+wake_on_start = false
+wake_on_crash = false
+probe_on_start = false
+
+[time]
+# Idle minutes before the server is put to sleep. Matches the AWS side.
+sleep_after = 1200
+# Never sleep within 5 minutes of waking, however empty it looks — stops a
+# flapping loop when someone's client is retrying a slow first connect.
+minimum_online_time = 300
+
+[motd]
+sleeping = "§b💤 Asleep §7— join to wake it (~30s)"
+starting = "§6Waking up §7— join again in ~30s"
+stopping = "§8Going to sleep §7— join to wake it back up"
+# Once awake the real server answers its own pings; leave its MOTD alone.
+from_server = true
+
+[join]
+# hold = keep the client on "Connecting..." until the server answers, so the join
+# just works. Clients hard-timeout at 30s and boot measures ~30s, so the hold
+# often JUST misses — kick is the fallback that tells them to try again, and the
+# second attempt lands. (lazymc's "lobby" method could bridge this seamlessly but
+# is experimental and unproven against NeoForge; revisit if the kick annoys.)
+methods = ["hold", "kick"]
+
+[join.hold]
+timeout = 28
+
+[join.kick]
+starting = "Waking the server up — rejoin in about 30 seconds."
+stopping = "Server is going to sleep. Rejoin in a moment to wake it back up."
+
+[rcon]
+# lazymc's RCON path is an alternative way to stop the server. We don't need it:
+# the shim stops the CONTAINER, which SIGTERMs the JVM and gets the same clean
+# save via stop_grace_period. Leaving it off keeps the RCON password out of the
+# internet-facing process.
+enabled = false
+
+[advanced]
+# server.properties belongs to itzg's entrypoint (OVERRIDE_SERVER_PROPERTIES);
+# a second writer would fight it.
+rewrite_server_properties = false
+
+[config]
+version = "0.2.11"

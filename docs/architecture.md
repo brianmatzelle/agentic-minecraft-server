@@ -9,6 +9,10 @@ itzg/docker-minecraft-server, Claude Code docs) via a verified research sweep.
 Layer 0  Git repo — source of truth (compose, manifests, mod lists, guardrails)
 Layer 1  Minecraft server  — itzg/minecraft-server, NeoForge, raw TCP 25565
             └─ a NORMAL container / K8s pod. NOT inside OpenShell.
+            └─ ASLEEP BY DEFAULT since 2026-08-24: lazymc holds :25565, wakes the
+               container on a whitelisted join and sleeps it after 20 idle
+               minutes; a waker sidecar owns the docker socket and the RAM gate.
+               See docs/sleep-on-idle.md.
 Layer 2  Maintenance agent — Hermes Agent + claude-code skill + native cron;
             edits mod lists/config in the repo, opens PRs; never touches the
             live world. Runs INSIDE an OpenShell egress sandbox.

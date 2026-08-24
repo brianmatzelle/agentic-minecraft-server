@@ -204,6 +204,7 @@ export function startInGameBridge({
   onMessage,
   log = (m) => console.log(`[ingame] ${m}`),
   reattachMs = 3000,
+  maxReattachMs = 60_000,
 }) {
   let stopped = false;
   let child = null;
@@ -237,8 +238,15 @@ export function startInGameBridge({
     }
   };
 
+  // Grows while the container stays down. Since 2026-08-24 a STOPPED server is the
+  // normal resting state (the server sleeps when idle — docs/sleep-on-idle.md), and
+  // `docker logs -f` against a stopped container returns instantly, so a fixed
+  // delay would mean spawning a doomed process every 3s forever.
+  let backoffMs = reattachMs;
+
   const attach = () => {
     if (stopped) return;
+    const attachedAt = Date.now();
     // `--since 1s` => only NEW lines (never replay history on (re)attach).
     child = spawn('docker', ['logs', '-f', '--since', '1s', container]);
     readLines(child.stdout, handleLine);
@@ -246,8 +254,14 @@ export function startInGameBridge({
     child.on('error', (e) => log(`docker logs spawn error: ${e.message}`));
     child.on('close', () => {
       if (stopped) return;
-      log(`log stream ended (container restart?) — reattaching in ${reattachMs}ms`);
-      setTimeout(attach, reattachMs);
+      // A stream that lived a while was a real session that ended (a restart, a
+      // deploy) — reattach promptly. One that ends immediately means the server
+      // is asleep, so ease off until it comes back.
+      backoffMs = Date.now() - attachedAt > 10_000
+        ? reattachMs
+        : Math.min(backoffMs * 2, maxReattachMs);
+      log(`log stream ended (server asleep or restarting?) — reattaching in ${backoffMs}ms`);
+      setTimeout(attach, backoffMs);
     });
   };
 

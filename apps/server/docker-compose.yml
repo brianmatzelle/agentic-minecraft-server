@@ -13,10 +13,27 @@ services:
     container_name: mc-neoforge
     tty: true
     stdin_open: true
-    restart: unless-stopped
+    # ASLEEP BY DEFAULT (2026-08-24). The game server is no longer an always-on
+    # service: lazymc (below) holds the public port, wakes this container when a
+    # whitelisted player joins, and sleeps it after 20 idle minutes — handing
+    # ~13.6 GB back to the box for local LLM work. See docs/sleep-on-idle.md.
+    #   profiles:   a bare `docker compose up -d` brings up every sidecar and
+    #               LEAVES THIS STOPPED, so a reboot comes back asleep. Anything
+    #               that deliberately starts the game must pass --profile game
+    #               (scripts/deploy.sh does).
+    #   restart no: docker must not resurrect it on daemon restart or boot
+    #               either — lazymc is the only thing that decides when it runs.
+    profiles: ["game"]
+    restart: "no"
+    # If the waker's RAM gate is ever wrong and the box goes OOM, the kernel picks
+    # the biggest RSS — which would be someone's 90 GB model mid-experiment. Bias
+    # the score so Minecraft is the first victim of its own bad call instead.
+    oom_score_adj: 500
     stop_grace_period: 120s                    # give the modded server up to 2m to save+shut down on stop/reboot (default is 10s)
     ports:
-      - "25565:25565"
+      # Host-only now: lazymc owns 0.0.0.0:25565 and proxies here. Republishing
+      # this on all interfaces would let players bypass wake/sleep entirely.
+      - "127.0.0.1:25566:25565"
     environment:
       EULA: "TRUE"                              # accepts https://aka.ms/MinecraftEULA
       TYPE: "NEOFORGE"
@@ -170,9 +187,10 @@ services:
     image: itzg/mc-backup
     container_name: mc-backup
     restart: unless-stopped
-    depends_on:
-      minecraft:
-        condition: service_healthy             # wait for the server's healthcheck before connecting RCON
+    # No depends_on since 2026-08-24: minecraft is asleep most of the time, and a
+    # service_healthy gate would hang `docker compose up -d` until it timed out.
+    # The sidecar retries RCON on its own, and PAUSE_IF_NO_PLAYERS already means
+    # it has nothing to snapshot while nobody is playing.
     environment:
       RCON_HOST: minecraft                      # reach the server by its compose service name (internal network)
       RCON_PASSWORD: "${RCON_PASSWORD:-minecraft}"   # MUST match the minecraft service above
@@ -198,9 +216,10 @@ services:
     image: itzg/mc-backup
     container_name: mc-backup-offsite
     restart: unless-stopped
-    depends_on:
-      minecraft:
-        condition: service_healthy             # wait for the server's healthcheck before connecting RCON
+    # No depends_on since 2026-08-24: minecraft is asleep most of the time, and a
+    # service_healthy gate would hang `docker compose up -d` until it timed out.
+    # The sidecar retries RCON on its own, and PAUSE_IF_NO_PLAYERS already means
+    # it has nothing to snapshot while nobody is playing.
     environment:
       RCON_HOST: minecraft                      # reach the server by its compose service name (internal network)
       RCON_PASSWORD: "${RCON_PASSWORD:-minecraft}"   # MUST match the minecraft service above
@@ -232,9 +251,8 @@ services:
     image: prom/prometheus:latest              # pin to a tested tag (e.g. v3.x) after first good boot
     container_name: mc-prometheus
     restart: unless-stopped
-    depends_on:
-      minecraft:
-        condition: service_healthy
+    # No depends_on — see the backups sidecar. Scrapes fail while the server
+    # sleeps, which is the correct record of "the server was not running".
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=1y        # keep a full year of history (box has the disk; this metric set is only ~hundreds of MB/yr)
@@ -415,10 +433,16 @@ services:
     shm_size: "1g"
     environment:
       GARVISCAM_LOGIN: "${GARVISCAM_LOGIN:-}"
+      # Joins via lazymc on the host (see garviscam/scripts/launch.sh) so the
+      # camera can wake a sleeping server and is counted by the idle timer.
+      GARVISCAM_SERVER: "${GARVISCAM_SERVER:-host.docker.internal}"
       XVFB_RES: "960x540"
       CAM_AUTOSTART: "1"                        # supervise client + capture (camloop.sh)
       GARVIS_STREAM: "${GARVIS_STREAM:-1}"      # web-stream kill switch (camloop stream_loop → owncast)
       OWNCAST_STREAM_KEY: "${OWNCAST_STREAM_KEY:-}"
+    # host.docker.internal → the bridge gateway, where lazymc listens on 25565.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - garviscam-data:/data
       - ../client:/pack:ro
@@ -521,6 +545,18 @@ services:
       PLAYCLIENT_LOGIN: "${PLAYCLIENT_LOGIN:-}"
       PLAY_RES: "${PLAY_RES:-2560x1080}"
       PLAY_AUTOSTART: "${PLAY_AUTOSTART:-0}"
+      # Quick-connect target: lazymc on the host, NOT the `minecraft` service —
+      # a join has to arrive through the proxy to wake a sleeping server and to
+      # be counted by the idle timer. See playclient/scripts/launch.sh.
+      PLAY_SERVER: "${PLAY_SERVER:-host.docker.internal}"
+      # 1 = auto-join on launch (today's behaviour: picking up the phone wakes
+      # the server). Note that with PLAY_AUTOSTART=1 this also means every host
+      # reboot wakes the server and holds it awake until the game is closed —
+      # set PLAY_JOIN=0 to have the client sit at the main menu instead.
+      PLAY_JOIN: "${PLAY_JOIN:-1}"
+    # host.docker.internal → the bridge gateway, where lazymc listens on 25565.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - playclient-data:/data
       - ../client:/pack:ro
@@ -598,6 +634,84 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu, video, display, graphics, utility, compute]
+
+  # --- Sleep/wake proxy (lazymc) ----------------------------------------------
+  # THE THING THAT HOLDS THE PUBLIC GAME PORT. While the server is asleep it
+  # answers status pings itself (so the multiplayer list shows the server as
+  # up, with a "join to wake" MOTD), and when a whitelisted player actually
+  # tries to join it runs its start command and holds the client until the
+  # server answers. After 20 idle minutes it stops the server again.
+  #
+  # Same binary + config shape as the AWS side has run in production since
+  # 2026-07 (starting.cc's per-tenant doorman → shared router).
+  #
+  # network_mode: host — it must bind the real 0.0.0.0:25565 that the router
+  # forwards, and it must reach the game server at a STABLE address. A compose
+  # service name is not stable here: a stopped container leaves compose's DNS,
+  # and "cannot resolve" is not a state lazymc handles, while a refused
+  # connection on 127.0.0.1:25566 is exactly what it expects from a sleeping
+  # server.
+  #
+  # It deliberately has NO docker access — see the waker below.
+  lazymc:
+    build: ./lazymc
+    container_name: mc-lazymc
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - waker
+    environment:
+      WAKER_URL: "http://127.0.0.1:8195"
+      WAKER_TOKEN: "${WAKER_TOKEN:?set WAKER_TOKEN in apps/server/.env}"
+    volumes:
+      # Repo is the source of truth for the config: edit + `docker compose
+      # restart lazymc`. Restarting only makes lazymc forget whether the server
+      # is running; the next join re-syncs it, and nobody gets kicked.
+      - ./lazymc/lazymc.toml:/etc/lazymc/lazymc.toml:ro
+      # Read-only, and only so wake_whitelist / block_banned_ips can read
+      # whitelist.json + banned-ips.json. Mounted as a DIRECTORY on purpose:
+      # bind-mounting those two files individually would pin their inodes, and
+      # an itzg whitelist rewrite (OVERRIDE_WHITELIST) would leave lazymc
+      # reading a stale copy forever.
+      - ./server-data:/server:ro
+
+  # --- Wake/sleep executor (waker) --------------------------------------------
+  # The ONLY part of the sleep path that holds the docker socket, which on this
+  # host is root-equivalent. lazymc — the process parsing packets straight off
+  # the internet — can only POST "please wake"; the process that can actually
+  # start containers is not reachable from off-box at all (127.0.0.1 bind).
+  #
+  # It also owns the RAM gate: this box runs local LLMs that transiently hold
+  # most of its 121 GB, and starting a 12 GB JVM into that would have the OOM
+  # killer take the model, not the game. Below WAKER_MIN_FREE_GB it waits, then
+  # refuses the wake and says so on Discord.
+  #
+  # Start/stop only — it never creates containers. Recreating the game server
+  # (new mods, new pins) stays with scripts/deploy.sh on the host, the one place
+  # that already knows the project directory and the version-match rules.
+  waker:
+    build: ./waker
+    container_name: mc-waker
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8195:8195"                  # host-only control plane, same shape as garvtunnel :8175
+    environment:
+      WAKER_TOKEN: "${WAKER_TOKEN:?set WAKER_TOKEN in apps/server/.env}"
+      WAKER_CONTAINER: "mc-neoforge"
+      # 12G heap (MEMORY above) + metaspace/direct buffers/GC + margin. If
+      # MC_MEMORY moves, move this with it.
+      WAKER_MIN_FREE_GB: "${WAKER_MIN_FREE_GB:-16}"
+      WAKER_WAIT_S: "${WAKER_WAIT_S:-120}"     # how long to wait for RAM before refusing
+      # Every start re-resolves the modlist against Modrinth and pulls the
+      # exporter jar from GitHub — there is no way to skip that — so a wake is
+      # only as reliable as DNS is at that second. Nobody watches a wake the way
+      # they watch a deploy, so retry a boot that dies on the way up.
+      WAKER_START_RETRIES: "${WAKER_START_RETRIES:-2}"
+      WAKER_BOOT_TIMEOUT_S: "${WAKER_BOOT_TIMEOUT_S:-120}"
+      WAKER_DISCORD_WEBHOOK: "${WAKER_DISCORD_WEBHOOK:-}"   # optional: shout when a wake is refused
+      WAKER_NOTIFY_ALL: "${WAKER_NOTIFY_ALL:-0}"            # 1 = also announce every wake/sleep
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   prometheus-data:                              # Prometheus TSDB (survives restarts)

@@ -3,6 +3,18 @@
 # Usage: launch.sh [online|offline] [WxH]
 #   online:  -l "$PLAYCLIENT_LOGIN" (MSA session cached in /data/work after a
 #            one-time `portablemc login`) — joins the real server. The default.
+#
+# PLAY_SERVER is the address it quick-connects to. It must be the WAKE PROXY
+# (lazymc on the host), not the `minecraft` service name: the game server is
+# asleep most of the time now, and only a join that arrives through lazymc can
+# wake it — one that goes straight to the container just fails, and one that
+# somehow got through would be invisible to the idle timer, which would then
+# sleep the server out from under you mid-game. host.docker.internal is the
+# host gateway (extra_hosts in docker-compose.yml). See docs/sleep-on-idle.md.
+#
+# PLAY_JOIN=0 launches the game but stops at the main menu instead of joining,
+# so PLAY_AUTOSTART=1 can keep the client warm for the phone WITHOUT holding the
+# server awake from the moment the box boots.
 #   offline: -u Player, cannot join an online-mode server — render testing only.
 set -euo pipefail
 MODE="${1:-online}"
@@ -33,7 +45,12 @@ ARGS=(--main-dir "$PMC_MAIN" --work-dir "$PMC_WORK"
       start "$NEO_ID" --resolution "$RES"
       --jvm-args "-Xmx8G -Xms2G -Dorg.lwjgl.librarypath=/data/lwjgl-arm64")
 case "$MODE" in
-  online)  ARGS+=(-l "${PLAYCLIENT_LOGIN:?set PLAYCLIENT_LOGIN in apps/server/.env}" -s minecraft) ;;
+  online)  ARGS+=(-l "${PLAYCLIENT_LOGIN:?set PLAYCLIENT_LOGIN in apps/server/.env}")
+           # `if`, not `[ … ] &&`: a false test as the last command of the case
+           # branch would exit the whole script under `set -e`.
+           if [ "${PLAY_JOIN:-1}" = "1" ]; then
+             ARGS+=(-s "${PLAY_SERVER:-host.docker.internal}")
+           fi ;;
   offline) ARGS+=(-u Player) ;;
 esac
 echo "launching $NEO_ID ($MODE, $RES) on $DISPLAY — log: /data/client.log"

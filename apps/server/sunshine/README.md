@@ -79,7 +79,11 @@ docker exec -d mc-playclient /opt/playclient/launch.sh online   # start the game
 docker exec mc-playclient tail -f /data/client.log              # watch it boot
 ```
 
-In game, the server address is **`minecraft:25565`** (the compose network name).
+In game, the server address is **`host.docker.internal`** — the host gateway, where
+the lazymc wake proxy listens. NOT `minecraft:25565`: the game server sleeps when
+empty now, and only a join that arrives through the proxy wakes it (a direct one
+is also invisible to the idle timer, which would then sleep it mid-game). See
+`docs/sleep-on-idle.md`.
 
 On the phone: install **Moonlight**, make sure Tailscale is up, add host
 `100.126.150.5`. Moonlight shows a PIN → enter it at

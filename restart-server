@@ -53,8 +53,11 @@ if [ -n "$cid" ] && [ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/nu
   echo "✓ reset complete — the world was saved before the restart."
 else
   echo "→ server is down — starting the full stack (server + sidecars)…"
-  docker compose up -d
-  echo "✓ started."
+  # --profile game: the minecraft service sits behind a compose profile so that a
+  # bare `up -d` (and a reboot) leaves it ASLEEP — see docs/sleep-on-idle.md. This
+  # command's contract is "ends UP", so it opts in explicitly.
+  docker compose --profile game up -d
+  echo "✓ started. It will sleep again after 20 idle minutes; a join wakes it."
 fi
 echo "  First boot after a mod change re-downloads mods; give it a few minutes."
 echo "  Watch for \"Done (…)! For help, type help\" in the logs."

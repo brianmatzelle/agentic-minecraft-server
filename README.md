@@ -9,7 +9,7 @@ maintained asynchronously by a Claude Code agent and driven from Discord by
 | Layer | What | Where it runs | Status |
 |------:|------|---------------|--------|
 | 0 | Git repo — source of truth (compose, manifests, mod lists, guardrails) | this repo | ✅ scaffolded |
-| 1 | Minecraft server — `itzg/minecraft-server`, NeoForge, TCP 25565 | a **normal** container / K8s pod | ✅ v1 ready |
+| 1 | Minecraft server — `itzg/minecraft-server`, NeoForge, TCP 25565 | a **normal** container / K8s pod | ✅ v1 ready — **sleeps when idle**, see `docs/sleep-on-idle.md` |
 | 2 | Maintenance agent — Hermes Agent + `claude-code` skill, cron, opens PRs | always-on host, **inside OpenShell** | 🧩 configured — confirm at install |
 | 3 | @Garvis Discord bot — friends request mods, get Windows install help | Node service | 🧩 configured — runnable in dry-run |
 | 4 | Exposure — itzg Helm chart, StatefulSet + PVC + L4 Service | Kubernetes | 🧩 configured — needs a cluster |
@@ -29,9 +29,19 @@ maintained asynchronously by a Claude Code agent and driven from Discord by
 ```bash
 cd apps/server
 cp .env.example .env        # then edit: set LEVEL_SEED, MC_VERSION, mods…
-docker compose up -d        # first boot downloads NeoForge + mods (be patient)
-docker compose logs -f      # watch for "Done (…)! For help, type help"
+docker compose up -d        # sidecars + the wake proxy. Does NOT start the game:
+                            # it is asleep by default and wakes when someone joins.
+docker compose logs -f mc-lazymc     # who is knocking, and what it did about it
+
+# To start the world by hand (a deploy, a test, an event):
+docker compose up -d minecraft       # first boot downloads NeoForge + mods (be patient)
+docker compose logs -f minecraft     # watch for "Done (…)! For help, type help"
 ```
+
+The server **sleeps after 20 idle minutes** and wakes when a whitelisted player
+tries to join (~40s), which hands ~13 GB of RAM back to the box in between. The
+first join after a quiet spell asks the player to rejoin once. Full story +
+knobs: `docs/sleep-on-idle.md`.
 
 From the repo root you can also use `npm run server:up` / `server:down` / `server:logs`.
 
