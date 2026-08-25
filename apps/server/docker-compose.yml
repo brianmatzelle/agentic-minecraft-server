@@ -658,6 +658,14 @@ services:
     container_name: mc-lazymc
     restart: unless-stopped
     network_mode: host
+    # Non-root, because nothing here needs root: 25565 is unprivileged, both
+    # mounts below are already 1000:1000, and lazymc never writes (its config is
+    # mounted :ro and [config] version is pinned, so the rewrite path is inert).
+    # This is the rule start-server.sh states, actually enforced — the process
+    # parsing packets straight off the internet holds no root-equivalent
+    # capability. Side benefit: the socket is then yours, so `ss` and sparktop
+    # can name the process holding the public port instead of showing "?".
+    user: "1000:1000"
     depends_on:
       - waker
     environment:
